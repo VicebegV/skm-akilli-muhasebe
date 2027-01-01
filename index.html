@@ -24,7 +24,7 @@ button{border:0;border-radius:11px;padding:13px 12px;font-weight:650;background:
 <section class="stats"><div class="stat"><span>Bu ay toplam</span><strong id="sum">0 kr</strong></div><div class="stat"><span>Belge sayısı</span><strong id="count">0</strong></div><div class="stat"><span>Kontrol bekleyen</span><strong id="pending">0</strong></div></section>
 <div class="actions"><button class="gold" onclick="document.getElementById('photo').click()">＋ Fiş / fatura ekle</button><button class="secondary" onclick="showForm()">＋ Elle kayıt gir</button></div>
 <input id="photo" type="file" accept="image/*,application/pdf" capture="environment" hidden>
-<section class="panel" id="entry" hidden><h2>Belge bilgileri</h2><p class="hint">Fotoğraf/PDF seçildi. Bu sürümde OCR otomatik okuma bağlı değildir; bilgileri kontrol ederek girin.</p><img id="preview">
+<section class="panel" id="entry" hidden><h2>Belge bilgileri</h2><p class="hint" id="ocrStatus">Belge seçildiğinde OCR otomatik okuyacak. Sonuçları kaydetmeden önce kontrol edin.</p><img id="preview"><div class="toolbar" style="margin-top:8px"><button type="button" class="secondary" id="ocrRetry">OCR tekrar çalıştır</button></div>
 <div class="grid">
 <div><label>Firma / tedarikçi</label><input id="vendor" placeholder="Örn. Bauhaus"></div><div><label>Belge tarihi</label><input id="date" type="date"></div>
 <div><label>Fatura / fiş no</label><input id="number"></div><div><label>Ana proje adı / numarası</label><input id="project" placeholder="Örn. 0022"></div>
@@ -40,6 +40,7 @@ button{border:0;border-radius:11px;padding:13px 12px;font-weight:650;background:
 <section class="panel"><h2>Dışa aktarım</h2><div class="toolbar"><button onclick="exportCSV()">Fiş listesi Excel (CSV)</button><button class="secondary" onclick="backup()">Yedek al</button><button class="secondary" onclick="document.getElementById('restore').click()">Yedeği yükle</button></div><input id="restore" type="file" accept="application/json" hidden><p class="hint">CSV dosyasını Excel'de açabilirsiniz. Bu prototip doğrudan Fortnox'a kayıt göndermez.</p></section>
 <p class="hint" style="text-align:center">SKM • İlk prototip — kayıtlar bu tarayıcıda saklanır.</p>
 </main>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <script>
 const DB='skm_receipts_v1';let records=[],pickedFile=null;const $=id=>document.getElementById(id);
 const money=n=>(Number(n)||0).toLocaleString('sv-SE',{style:'currency',currency:'SEK'});
@@ -48,7 +49,31 @@ function read(){try{records=JSON.parse(localStorage.getItem(DB)||'[]')}catch{rec
 function write(){localStorage.setItem(DB,JSON.stringify(records));render()}
 function showForm(){$('entry').hidden=false;$('date').value=new Date().toISOString().slice(0,10);$('entry').scrollIntoView({behavior:'smooth'})}
 function hideForm(){$('entry').hidden=true;pickedFile=null;$('photo').value='';$('preview').style.display='none'}
-$('photo').addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;pickedFile=f;showForm();if(f.type.startsWith('image/')){$('preview').src=URL.createObjectURL(f);$('preview').style.display='block'}});
+async function runOCR(file){
+ const status=$('ocrStatus');if(!file)return;
+ if(!file.type.startsWith('image/')){status.textContent='PDF seçildi. Bu sürümde OCR yalnızca fotoğraf dosyalarında çalışır; PDF bilgilerini manuel girin.';return}
+ status.textContent='OCR çalışıyor… Fotoğrafın netliğine göre biraz sürebilir.';
+ try{
+  if(!window.Tesseract)throw new Error('OCR motoru yüklenemedi. İnternet bağlantısını kontrol edin.');
+  const result=await Tesseract.recognize(file,'swe+eng');
+  const raw=result.data.text||'';
+  const lines=raw.split(/\\r?\\n/).map(x=>x.trim()).filter(Boolean);
+  const vendor=lines.find(x=>x.length>2&&x.length<55&&!/^(org|moms|vat|total|summa|kvitto|receipt|faktura|invoice|datum|date)/i.test(x));
+  if(vendor&&!$('vendor').value)$('vendor').value=vendor;
+  const dateMatch=raw.match(/\\b(20\\d{2})[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\\d|3[01])\\b/)||raw.match(/\\b(0?[1-9]|[12]\\d|3[01])[-/.](0?[1-9]|1[0-2])[-/.](20\\d{2})\\b/);
+  if(dateMatch&&!$('date').value){let y,m,d;if(dateMatch[1].length===4){[,y,m,d]=dateMatch}else{d=dateMatch[1];m=dateMatch[2];y=dateMatch[3]}$('date').value=y+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0')}
+  const labeled=raw.match(/(?:total(?:t)?|att betala|summa(?: att betala)?|belopp att betala)[^\\d]{0,18}(\\d[\\d .]*[,\\.]\\d{2})/i);
+  const amounts=[...raw.matchAll(/\\b(\\d{1,3}(?:[ .]\\d{3})*[,\\.]\\d{2})\\b/g)].map(m=>Number(m[1].replace(/[ .]/g,'').replace(',','.'))).filter(n=>n>0);
+  const total=labeled?Number(labeled[1].replace(/[ .]/g,'').replace(',','.')):(amounts.length?Math.max(...amounts):0);
+  if(total>0&&!$('total').value){$('total').value=total.toFixed(2)}
+  const invoice=raw.match(/(?:faktura(?:nummer|nr)?|invoice(?:\s*(?:no|number))?|kvitto(?:\s*nr)?)[^A-Z0-9]{0,12}([A-Z0-9-]{3,})/i);
+  if(invoice&&!$('number').value)$('number').value=invoice[1];
+  if(total>0&&$('vat').value!=='custom'&&!$('net').value){const rate=Number($('vat').value);const net=total/(1+rate/100);$('net').value=net.toFixed(2);$('vatAmount').value=(total-net).toFixed(2)}
+  status.textContent='OCR tamamlandı. Bulunan alanları kontrol edin; okunamayan bilgileri elle düzeltin.';
+ }catch(err){status.textContent='OCR başarısız: '+err.message}
+}
+$('photo').addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;pickedFile=f;showForm();if(f.type.startsWith('image/')){$('preview').src=URL.createObjectURL(f);$('preview').style.display='block'}runOCR(f)});
+$('ocrRetry').addEventListener('click',()=>runOCR(pickedFile));
 $('net').addEventListener('input',()=>{if($('vat').value!=='custom'){let v=Number($('net').value)*Number($('vat').value)/100;$('vatAmount').value=v.toFixed(2);$('total').value=(Number($('net').value)+v).toFixed(2)}});
 $('vat').addEventListener('change',()=>$('net').dispatchEvent(new Event('input')));
 function saveRecord(){const vendor=$('vendor').value.trim(),date=$('date').value,total=Number($('total').value);if(!vendor||!date||!Number.isFinite(total)||total<=0){alert('Firma, tarih ve geçerli toplam tutarı gir.');return}
